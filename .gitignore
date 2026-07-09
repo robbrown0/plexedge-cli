@@ -1,0 +1,28 @@
+# Private config and secrets
+config.json
+.env
+*.env
+plexedge.env
+env
+
+# System configs
+wg0.conf
+Caddyfile
+
+# Caches and runtime data
+/var/
+*.log
+*.tmp
+*.bak
+isp-cache.json
+device-cache.json
+
+# Screenshots
+screenshots/
+*.png
+*.jpg
+*.jpeg
+
+# Python
+__pycache__/
+*.pyc

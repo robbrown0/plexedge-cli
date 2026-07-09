@@ -1,0 +1,42 @@
+{
+  "app_title": "PLEX EDGE COMMAND CENTER",
+  "app_subtitle": "WireGuard Edge View for Plex Servers",
+
+  "env_file": "/etc/plexedge/env",
+  "isp_cache_file": "/var/cache/plexedge/isp-cache.json",
+  "device_cache_file": "/var/cache/plexedge/device-cache.json",
+
+  "wg_interface": "wg0",
+  "vps_wg_ip": "10.0.0.1",
+  "display_tz": "America/New_York",
+
+  "servers": [
+    {
+      "name": "Linux   - Plex Server",
+      "platform": "Linux",
+      "plex_name": "Plex Server",
+      "short": "Plex",
+      "base_url": "https://10.0.0.2:32400",
+      "tunnel_ip": "10.0.0.2",
+      "token_env": "PLEX_TOKEN"
+    },
+    {
+      "name": "Windows - Plex Server 2",
+      "platform": "Windows",
+      "plex_name": "Plex Server 2",
+      "short": "Plex 2",
+      "base_url": "http://10.0.0.3:32400",
+      "tunnel_ip": "10.0.0.3",
+      "token_env": "PLEX_TOKEN"
+    }
+  ],
+
+  "public_urls": [
+    ["Plex Public", "https://plex.example.com/identity"]
+  ],
+
+  "edge_checks": [
+    ["Plex public", "https://plex.example.com/identity"],
+    ["Plex tunnel", "https://10.0.0.2:32400/identity"]
+  ]
+}

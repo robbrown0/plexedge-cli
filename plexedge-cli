@@ -1,0 +1,1746 @@
+#!/usr/bin/env python3
+
+import argparse
+import html
+import ipaddress
+import json
+import os
+import re
+import select
+import ssl
+import subprocess
+import sys
+import termios
+import tty
+import time
+import shutil
+import urllib.request
+import xml.etree.ElementTree as ET
+from datetime import datetime, timezone, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+CONFIG_FILE = os.environ.get("PLEXEDGE_CONFIG", "/etc/plexedge/config.json")
+
+APP_TITLE = "PLEX EDGE COMMAND CENTER"
+APP_SUBTITLE = "WireGuard Edge View for Plex Servers"
+
+ENV_FILE = "/etc/plexedge/env"
+ISP_CACHE_FILE = "/var/cache/plexedge/isp-cache.json"
+DEVICE_CACHE_FILE = "/var/cache/plexedge/device-cache.json"
+
+WG_IF = "wg0"
+VPS_WG_IP = "10.0.0.1"
+DISPLAY_TZ = os.environ.get("PLEXEDGE_TZ", "America/New_York")
+
+SERVERS = []
+PUBLIC_URLS = []
+EDGE_CHECKS = []
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+C = {
+    "reset": "\033[0m",
+    "bold": "\033[1m",
+    "dim": "\033[2m",
+
+    "red": "\033[91m",
+    "green": "\033[92m",
+    "yellow": "\033[93m",
+    "blue": "\033[94m",
+    "magenta": "\033[95m",
+    "cyan": "\033[96m",
+    "white": "\033[97m",
+    "gray": "\033[90m",
+
+    "b_red": "\033[1;38;5;196m",
+    "b_green": "[1;38;5;82m",
+    "b_deep_green": "[1;38;5;28m",
+    "b_classic_green": "[1;38;5;34m",
+    "b_yellow": "\033[1;38;5;226m",
+    "b_blue": "[1;38;5;33m",
+    "b_magenta": "\033[1;38;5;201m",
+    "b_cyan": "[1;38;5;51m",
+    "b_white": "\033[1;38;5;231m",
+
+    "bg_green": "\033[42m\033[30m",
+    "bg_yellow": "\033[43m\033[30m",
+    "bg_red": "\033[41m\033[97m",
+    "bg_blue": "\033[44m\033[97m",
+    "bg_magenta": "\033[45m\033[97m",
+    "bg_gray": "\033[100m\033[97m",
+}
+
+
+def color(text, name):
+    return f"{C.get(name, '')}{text}{C['reset']}"
+
+
+def plain(text):
+    return ANSI_RE.sub("", str(text))
+
+
+def visible_len(text):
+    return len(plain(text))
+
+
+def pad(text, width):
+    text = str(text)
+    extra = width - visible_len(text)
+    if extra > 0:
+        return text + (" " * extra)
+    return text
+
+
+def cut(text, width):
+    text = plain(text)
+    if len(text) <= width:
+        return text
+    if width <= 1:
+        return "…"
+    return text[:width - 1] + "…"
+
+
+def fit(text, width):
+    if visible_len(text) > width:
+        return cut(text, width)
+    return pad(text, width)
+
+
+def badge(text, kind="gray"):
+    bg = {
+        "green": "bg_green",
+        "yellow": "bg_yellow",
+        "red": "bg_red",
+        "blue": "bg_blue",
+        "magenta": "bg_magenta",
+        "gray": "bg_gray",
+    }.get(kind, "bg_gray")
+
+    return color(f" {text} ", bg)
+
+
+def get_width(args_width):
+    if args_width:
+        return max(76, min(args_width, 180))
+
+    cols = shutil.get_terminal_size((120, 40)).columns
+
+    # Leave two columns of safety so the right border does not wrap or drift.
+    # This matters in some terminals where the reported width is a hair optimistic.
+    safe_cols = max(76, cols - 2)
+
+    return max(90, min(safe_cols, 118))
+
+
+def field(text, width, color_name=None):
+    text = str(text or "")
+    if color_name:
+        text = color(text, color_name)
+
+    if visible_len(text) > width:
+        text = cut(text, width)
+
+    return pad(text, width)
+
+
+def box(title, rows, width, border="b_cyan"):
+    width = max(76, int(width))
+
+    # Row format is:
+    #   ║ + space + body + space + ║
+    # That means the body is width - 4.
+    #
+    # Top and bottom format is:
+    #   ╔ + line + ╗
+    # That means the line must be width - 2.
+    #
+    # This fixes the right side looking two spaces off.
+    body_width = width - 4
+    border_width = width - 2
+
+    title_text = f" {title} "
+    title_text = cut(title_text, border_width)
+
+    title_len = visible_len(title_text)
+    left = max(0, (border_width - title_len) // 2)
+    right = max(0, border_width - title_len - left)
+
+    print(color("╔" + ("═" * left) + title_text + ("═" * right) + "╗", border))
+
+    for row in rows:
+        row = str(row or "")
+
+        if visible_len(row) > body_width:
+            row = cut(row, body_width)
+
+        body = pad(row, body_width)
+        print(color("║ ", border) + body + color(" ║", border))
+
+    print(color("╚" + ("═" * border_width) + "╝", border))
+
+
+def clear_screen(hard=False):
+    if hard:
+        # Clear visible screen, scrollback, and place cursor at home.
+        print("[H[2J[3J", end="")
+    else:
+        print("[H[2J", end="")
+
+
+
+def normalize_pairs(items):
+    pairs = []
+
+    for item in items or []:
+        if isinstance(item, dict):
+            name = item.get("name") or item.get("label") or "Check"
+            url = item.get("url") or ""
+        elif isinstance(item, (list, tuple)) and len(item) >= 2:
+            name, url = item[0], item[1]
+        else:
+            continue
+
+        if url:
+            pairs.append((str(name), str(url)))
+
+    return pairs
+
+
+def normalize_server(server):
+    item = dict(server or {})
+
+    name = item.get("name") or item.get("short") or item.get("plex_name") or "Plex Server"
+    platform = item.get("platform") or ""
+    short = item.get("short") or item.get("plex_name") or name
+
+    item["name"] = str(name)
+    item["platform"] = str(platform)
+    item["plex_name"] = str(item.get("plex_name") or short)
+    item["short"] = str(short)
+    item["base_url"] = str(item.get("base_url") or "")
+    item["tunnel_ip"] = str(item.get("tunnel_ip") or "")
+    item["token_env"] = str(item.get("token_env") or "PLEX_TOKEN")
+
+    if not item.get("border"):
+        platform_lower = item["platform"].lower()
+
+        if platform_lower == "linux":
+            item["border"] = "b_classic_green"
+        elif platform_lower == "windows":
+            item["border"] = "b_blue"
+        else:
+            item["border"] = "b_white"
+
+    return item
+
+
+def load_config():
+    global CONFIG_FILE
+    global APP_TITLE, APP_SUBTITLE
+    global ENV_FILE, ISP_CACHE_FILE, DEVICE_CACHE_FILE
+    global WG_IF, VPS_WG_IP, DISPLAY_TZ
+    global SERVERS, PUBLIC_URLS, EDGE_CHECKS
+
+    CONFIG_FILE = os.environ.get("PLEXEDGE_CONFIG", CONFIG_FILE)
+    path = Path(CONFIG_FILE)
+
+    if not path.exists():
+        return
+
+    try:
+        cfg = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as e:
+        raise SystemExit(f"Could not read config file {CONFIG_FILE}: {e}")
+
+    if not isinstance(cfg, dict):
+        raise SystemExit(f"Config file {CONFIG_FILE} must contain a JSON object.")
+
+    APP_TITLE = str(cfg.get("app_title", APP_TITLE))
+    APP_SUBTITLE = str(cfg.get("app_subtitle", APP_SUBTITLE))
+
+    ENV_FILE = str(cfg.get("env_file", ENV_FILE))
+    ISP_CACHE_FILE = str(cfg.get("isp_cache_file", ISP_CACHE_FILE))
+    DEVICE_CACHE_FILE = str(cfg.get("device_cache_file", DEVICE_CACHE_FILE))
+
+    WG_IF = str(cfg.get("wg_interface", WG_IF))
+    VPS_WG_IP = str(cfg.get("vps_wg_ip", VPS_WG_IP))
+
+    DISPLAY_TZ = os.environ.get("PLEXEDGE_TZ", str(cfg.get("display_tz", DISPLAY_TZ)))
+
+    SERVERS = [normalize_server(server) for server in cfg.get("servers", SERVERS)]
+    PUBLIC_URLS = normalize_pairs(cfg.get("public_urls", PUBLIC_URLS))
+    EDGE_CHECKS = normalize_pairs(cfg.get("edge_checks", cfg.get("public_urls", EDGE_CHECKS or PUBLIC_URLS)))
+
+
+
+def load_env():
+    if not os.path.exists(ENV_FILE):
+        return
+
+    with open(ENV_FILE, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+
+            key, value = line.split("=", 1)
+            os.environ[key.strip()] = value.strip().strip('"').strip("'")
+
+
+def get_token(server):
+    token_env = server.get("token_env", "PLEX_TOKEN")
+    return os.environ.get(token_env) or os.environ.get("PLEX_TOKEN") or ""
+
+
+def run_cmd(cmd, timeout=3):
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return result.stdout.strip()
+    except Exception:
+        return ""
+
+
+def fetch_xml(url, token="", timeout=5):
+    headers = {
+        "Accept": "application/xml",
+        "X-Plex-Client-Identifier": "plexedge-cli",
+        "X-Plex-Product": "PlexEdgeCLI",
+        "X-Plex-Version": "3.0",
+    }
+
+    if token:
+        headers["X-Plex-Token"] = token
+
+    req = urllib.request.Request(url, headers=headers)
+
+    context = None
+    if url.startswith("https://"):
+        context = ssl._create_unverified_context()
+
+    with urllib.request.urlopen(req, timeout=timeout, context=context) as response:
+        return ET.fromstring(response.read())
+
+
+def attr(node, key, default=""):
+    if node is None:
+        return default
+    return node.attrib.get(key, default)
+
+
+def ms_to_time(value):
+    try:
+        seconds = int(value) // 1000
+    except Exception:
+        return "0:00"
+
+    hours = seconds // 3600
+    minutes = (seconds % 3600) // 60
+    secs = seconds % 60
+
+    if hours:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+
+    return f"{minutes}:{secs:02d}"
+
+
+def percent(view_offset, duration):
+    try:
+        view_offset = int(view_offset)
+        duration = int(duration)
+
+        if duration <= 0:
+            return 0
+
+        return max(0, min(100, round((view_offset / duration) * 100)))
+    except Exception:
+        return 0
+
+
+def progress_bar(pct, width=28):
+    filled = round(width * pct / 100)
+    empty = width - filled
+
+    if pct >= 80:
+        fill = "b_green"
+    elif pct >= 45:
+        fill = "b_cyan"
+    else:
+        fill = "b_blue"
+
+    return color("█" * filled, fill) + color("░" * empty, "gray") + f" {pct:>3}%"
+
+
+def title_for_item(item):
+    media_type = item.attrib.get("type", "")
+    title = item.attrib.get("title", "Unknown title")
+    grandparent = item.attrib.get("grandparentTitle", "")
+    year = item.attrib.get("year", "")
+
+    if media_type == "episode":
+        show = grandparent or "Unknown show"
+        code = episode_code(item)
+        return f"{show} | {code} | {title}" if code else f"{show} | {title}"
+
+    if media_type == "track":
+        parent = item.attrib.get("parentTitle", "")
+        parts = [grandparent, parent, title]
+        return " | ".join([p for p in parts if p])
+
+    if year:
+        return f"{title} ({year})"
+
+    return title
+
+
+def fmt_bytes(value):
+    try:
+        value = float(value)
+    except Exception:
+        value = 0
+
+    units = ["B", "KB", "MB", "GB", "TB"]
+    idx = 0
+
+    while value >= 1024 and idx < len(units) - 1:
+        value /= 1024
+        idx += 1
+
+    if idx == 0:
+        return f"{int(value)} {units[idx]}"
+
+    return f"{value:.1f} {units[idx]}"
+
+
+def age_string(ts):
+    try:
+        ts = int(ts)
+    except Exception:
+        ts = 0
+
+    if ts <= 0:
+        return "never"
+
+    diff = int(time.time()) - ts
+
+    if diff < 0:
+        return "clock issue"
+    if diff < 60:
+        return f"{diff}s"
+    if diff < 3600:
+        return f"{diff // 60}m"
+    if diff < 86400:
+        return f"{diff // 3600}h"
+
+    return f"{diff // 86400}d"
+
+
+def ping_ms(ip):
+    out = run_cmd(["ping", "-c", "1", "-W", "1", ip], timeout=2)
+
+    for part in out.split():
+        if part.startswith("time="):
+            return part.replace("time=", "") + " ms"
+
+    return "fail"
+
+
+def wg_peers():
+    out = run_cmd(["wg", "show", WG_IF, "dump"], timeout=3)
+    peers = {}
+
+    for line in out.splitlines():
+        fields = line.split("\t")
+
+        if len(fields) < 8:
+            continue
+
+        public_key = fields[0]
+        endpoint = fields[2]
+        allowed_ips = fields[3]
+        latest = fields[4]
+        rx = fields[5]
+        tx = fields[6]
+
+        for ip in allowed_ips.split(","):
+            ip = ip.strip()
+
+            if ip.endswith("/32"):
+                peers[ip.replace("/32", "")] = {
+                    "public_key": public_key,
+                    "endpoint": "" if endpoint == "(none)" else endpoint,
+                    "latest": latest,
+                    "rx": rx,
+                    "tx": tx,
+                }
+
+    return peers
+
+
+def load_isp_cache():
+    try:
+        with open(ISP_CACHE_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_isp_cache(cache):
+    try:
+        Path(ISP_CACHE_FILE).parent.mkdir(parents=True, exist_ok=True)
+        tmp = ISP_CACHE_FILE + ".tmp"
+
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cache, f, indent=2, sort_keys=True)
+
+        os.replace(tmp, ISP_CACHE_FILE)
+        os.chmod(ISP_CACHE_FILE, 0o600)
+    except Exception:
+        pass
+
+
+def is_public_ip(ip):
+    try:
+        obj = ipaddress.ip_address(ip)
+        return not (
+            obj.is_private
+            or obj.is_loopback
+            or obj.is_link_local
+            or obj.is_multicast
+            or obj.is_reserved
+            or obj.is_unspecified
+        )
+    except Exception:
+        return False
+
+
+def lookup_isp(ip, cache, no_isp=False):
+    if no_isp:
+        return "ISP lookup off"
+
+    if not ip:
+        return "unknown"
+
+    if not is_public_ip(ip):
+        return "Private/LAN"
+
+    now = int(time.time())
+    cached = cache.get(ip)
+
+    if cached:
+        ttl = cached.get("ttl", 2592000)
+        ts = cached.get("ts", 0)
+
+        if now - ts < ttl:
+            return cached.get("label", "cached")
+
+    url = f"https://ipwho.is/{ip}?fields=success,message,ip,country_code,region,city,connection"
+
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "plexedge-cli"})
+        with urllib.request.urlopen(req, timeout=4) as response:
+            data = json.loads(response.read().decode("utf-8", errors="replace"))
+
+        if not data.get("success", False):
+            label = "lookup unavailable"
+            cache[ip] = {"label": label, "ts": now, "ttl": 3600}
+            save_isp_cache(cache)
+            return label
+
+        conn = data.get("connection") or {}
+        isp = conn.get("isp") or conn.get("org") or conn.get("asn") or "unknown ISP"
+        city = data.get("city") or ""
+        region = data.get("region") or ""
+        country = data.get("country_code") or ""
+
+        place = ", ".join([p for p in [city, region, country] if p])
+        label = isp if not place else f"{isp} | {place}"
+
+        cache[ip] = {"label": label, "ts": now, "ttl": 2592000}
+        save_isp_cache(cache)
+        return label
+
+    except Exception:
+        label = "lookup failed"
+        cache[ip] = {"label": label, "ts": now, "ttl": 3600}
+        save_isp_cache(cache)
+        return label
+
+
+
+
+
+
+
+def pipe_parts(value):
+    return [part.strip() for part in str(value or "").split("|")]
+
+
+def pipe_widths(*values):
+    rows = [pipe_parts(value) for value in values if value is not None]
+    max_cols = max((len(row) for row in rows), default=0)
+    widths = []
+
+    for idx in range(max_cols):
+        width = 0
+
+        for row in rows:
+            if idx < len(row):
+                width = max(width, visible_len(row[idx]))
+
+        widths.append(width)
+
+    return widths
+
+
+def align_pipe(value, widths):
+    parts = pipe_parts(value)
+    aligned = []
+
+    for idx, part in enumerate(parts):
+        if idx < len(parts) - 1:
+            target = widths[idx] if idx < len(widths) else visible_len(part)
+            aligned.append(pad(part, target))
+        else:
+            aligned.append(part)
+
+    return " | ".join(aligned)
+
+
+def format_tc_speed(value):
+    try:
+        raw = float(value)
+        floored = int(raw * 100) / 100
+        return f"{floored:.2f}x"
+    except Exception:
+        return str(value or "")
+
+
+def load_device_cache():
+    try:
+        with open(DEVICE_CACHE_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_device_cache(cache):
+    try:
+        Path(DEVICE_CACHE_FILE).parent.mkdir(parents=True, exist_ok=True)
+        tmp = DEVICE_CACHE_FILE + ".tmp"
+
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cache, f, indent=2, sort_keys=True)
+
+        os.replace(tmp, DEVICE_CACHE_FILE)
+        os.chmod(DEVICE_CACHE_FILE, 0o600)
+    except Exception:
+        pass
+
+
+def boolish(value):
+    return str(value or "").lower() in ("1", "true", "yes")
+
+
+def channel_label(value):
+    value = str(value or "").strip()
+
+    if value == "1":
+        return "mono"
+    if value == "2":
+        return "stereo"
+    if value == "6":
+        return "5.1"
+    if value == "8":
+        return "7.1"
+
+    return f"{value}ch" if value else ""
+
+
+def codec(value):
+    value = str(value or "").strip()
+    return value.upper() if value else ""
+
+
+def media_resolution(media, transcode=None):
+    if transcode is not None:
+        height = attr(transcode, "height", "")
+        if height:
+            return f"{height}p"
+
+    resolution = attr(media, "videoResolution", "")
+    height = attr(media, "height", "")
+
+    if resolution:
+        return f"{resolution}p" if resolution.isdigit() else resolution
+
+    if height:
+        return f"{height}p"
+
+    return ""
+
+
+def first_part(media):
+    if media is None:
+        return None
+    return media.find("Part")
+
+
+def source_line(media):
+    part = first_part(media)
+
+    container = attr(media, "container", attr(part, "container", ""))
+    bitrate = attr(media, "bitrate", attr(part, "bitrate", ""))
+    video = " ".join([x for x in [
+        media_resolution(media),
+        codec(attr(media, "videoCodec", "")),
+        attr(media, "videoProfile", ""),
+    ] if x])
+
+    audio = " ".join([x for x in [
+        codec(attr(media, "audioCodec", "")),
+        channel_label(attr(media, "audioChannels", "")),
+    ] if x])
+
+    bits = [x for x in [video, audio, codec(container)] if x]
+
+    if bitrate:
+        bits.append(f"{bitrate} kbps")
+
+    return " | ".join(bits) if bits else "unknown"
+
+
+def hw_status(transcode):
+    if transcode is None:
+        return ""
+
+    for key, value in transcode.attrib.items():
+        lk = key.lower()
+
+        if "hw" in lk or "hardware" in lk:
+            if boolish(value):
+                return "HW"
+
+    return "SW/Unknown"
+
+
+def output_line(media, transcode, decision):
+    if transcode is None:
+        return decision
+
+    video = " ".join([x for x in [
+        media_resolution(media, transcode),
+        codec(attr(transcode, "videoCodec", attr(media, "videoCodec", ""))),
+    ] if x])
+
+    audio = " ".join([x for x in [
+        codec(attr(transcode, "audioCodec", attr(media, "audioCodec", ""))),
+        channel_label(attr(transcode, "audioChannels", attr(media, "audioChannels", ""))),
+    ] if x])
+
+    container = codec(attr(transcode, "container", ""))
+
+    parts = [x for x in [video, audio, container, hw_status(transcode)] if x]
+    return " | ".join(parts) if parts else "Transcode"
+
+
+def remaining_and_end(view_offset, duration):
+    try:
+        remaining_ms = max(0, int(duration) - int(view_offset))
+    except Exception:
+        return "unknown", "unknown"
+
+    remaining = ms_to_time(str(remaining_ms))
+
+    try:
+        tz = ZoneInfo(DISPLAY_TZ)
+    except Exception:
+        tz = datetime.now().astimezone().tzinfo
+
+    end_time = datetime.now(tz) + timedelta(milliseconds=remaining_ms)
+
+    return remaining, end_time.strftime("%I:%M %p").lstrip("0")
+
+
+
+def episode_code(item):
+    try:
+        season = int(item.attrib.get("parentIndex", "0"))
+        episode = int(item.attrib.get("index", "0"))
+
+        if season > 0 and episode > 0:
+            return f"S{season:02d}E{episode:02d}"
+    except Exception:
+        pass
+
+    return ""
+
+
+def device_status_for(session, cache):
+    user = session.get("user", "unknown")
+    player = session.get("player", "")
+    device = session.get("device", "")
+    platform = session.get("platform_client", "")
+    machine = session.get("player_machine_id", "")
+    address = session.get("address", "")
+
+    identity = machine or f"{player}|{device}|{platform}|{address}"
+    key = f"{user}|{identity}"
+    now = int(time.time())
+
+    if key not in cache:
+        cache[key] = {
+            "first_seen": now,
+            "last_seen": now,
+            "user": user,
+            "player": player,
+            "device": device,
+            "platform": platform,
+            "address": address,
+        }
+        return "NEW"
+
+    cache[key]["last_seen"] = now
+    return "Known"
+
+
+def check_identity(server):
+    token = get_token(server)
+
+    try:
+        root = fetch_xml(f"{server['base_url']}/identity", token)
+        return {
+            "ok": True,
+            "version": root.attrib.get("version", ""),
+            "machine_id": root.attrib.get("machineIdentifier", ""),
+        }
+    except Exception as e:
+        return {
+            "ok": False,
+            "error": str(e),
+        }
+
+
+def check_public_url(name, url):
+    try:
+        fetch_xml(url, timeout=4)
+        return {"name": name, "url": url, "ok": True}
+    except Exception as e:
+        return {"name": name, "url": url, "ok": False, "error": str(e)}
+
+
+def get_sessions(server, isp_cache, device_cache, no_isp=False):
+    token = get_token(server)
+
+    if not token:
+        raise RuntimeError("No Plex token configured")
+
+    root = fetch_xml(f"{server['base_url']}/status/sessions", token)
+    sessions = []
+
+    for item in list(root):
+        if item.tag not in ("Video", "Track"):
+            continue
+
+        user = item.find("User")
+        player = item.find("Player")
+        media = item.find("Media")
+        transcode = item.find("TranscodeSession")
+
+        view_offset = item.attrib.get("viewOffset", "0")
+        duration = item.attrib.get("duration", "0")
+        pct = percent(view_offset, duration)
+
+        video_decision = attr(media, "videoDecision", attr(transcode, "videoDecision", "unknown"))
+        audio_decision = attr(media, "audioDecision", attr(transcode, "audioDecision", "unknown"))
+        bandwidth = attr(media, "bandwidth", attr(media, "bitrate", attr(transcode, "sourceVideoBitrate", "")))
+
+        if transcode is not None:
+            decision = "Transcode"
+        elif video_decision == "copy" or audio_decision == "copy":
+            decision = "Direct Stream"
+        elif video_decision == "transcode" or audio_decision == "transcode":
+            decision = "Transcode"
+        else:
+            decision = "Direct Play"
+
+        client_ip = attr(player, "address", "")
+        isp = lookup_isp(client_ip, isp_cache, no_isp=no_isp)
+        remaining, ends_at = remaining_and_end(view_offset, duration)
+
+        session = {
+            "server": server["short"],
+            "server_full": server["name"],
+            "server_platform": server["platform"],
+            "user": attr(user, "title", "Unknown user"),
+            "state": attr(player, "state", "unknown"),
+            "title": title_for_item(item),
+            "episode_code": episode_code(item),
+            "player": attr(player, "product", "Unknown player"),
+            "device": attr(player, "device", ""),
+            "platform_client": attr(player, "platform", ""),
+            "player_machine_id": attr(player, "machineIdentifier", ""),
+            "address": client_ip,
+            "isp": isp,
+            "progress": f"{ms_to_time(view_offset)} / {ms_to_time(duration)}",
+            "remaining": remaining,
+            "ends_at": ends_at,
+            "percent": pct,
+            "video_decision": video_decision,
+            "audio_decision": audio_decision,
+            "bandwidth": bandwidth,
+            "decision": decision,
+            "transcode": transcode is not None,
+            "hw_status": hw_status(transcode),
+            "source_line": source_line(media),
+            "output_line": output_line(media, transcode, decision),
+            "tc_speed": format_tc_speed(attr(transcode, "speed", "")),
+            "tc_throttled": attr(transcode, "throttled", ""),
+        }
+
+        session["device_status"] = device_status_for(session, device_cache)
+        sessions.append(session)
+
+    return sessions
+
+
+def collect(args):
+    peers = wg_peers()
+    isp_cache = load_isp_cache()
+    device_cache = load_device_cache()
+    servers = []
+    sessions = []
+    warnings = []
+    public_checks = []
+
+    for server in SERVERS:
+        identity = check_identity(server)
+        peer = peers.get(server["tunnel_ip"], {})
+        ping = ping_ms(server["tunnel_ip"])
+
+        try:
+            server_sessions = get_sessions(server, isp_cache, device_cache, no_isp=args.no_isp)
+            session_error = ""
+            sessions.extend(server_sessions)
+        except Exception as e:
+            server_sessions = []
+            session_error = str(e)
+            warnings.append(f"{server['name']} session query failed: {e}")
+
+        if not identity.get("ok"):
+            warnings.append(f"{server['name']} Plex API is not reachable")
+
+        if ping == "fail":
+            warnings.append(f"{server['name']} tunnel ping failed")
+
+        if age_string(peer.get("latest", "0")) == "never":
+            warnings.append(f"{server['name']} WireGuard handshake missing")
+
+        servers.append({
+            "name": server["name"],
+            "platform": server["platform"],
+            "plex_name": server["plex_name"],
+            "short": server["short"],
+            "ip": server["tunnel_ip"],
+            "identity": identity,
+            "peer": peer,
+            "ping": ping,
+            "sessions": server_sessions,
+            "session_error": session_error,
+        })
+
+    if args.show_urls:
+        for name, url in PUBLIC_URLS:
+            result = check_public_url(name, url)
+            public_checks.append(result)
+
+            if not result["ok"]:
+                warnings.append(f"{name} public URL failed")
+
+    for session in sessions:
+        if session["transcode"]:
+            warnings.append(f"{session['user']} is transcoding on {session['server']}: {session['title']}")
+
+    save_device_cache(device_cache)
+    return servers, sessions, warnings, public_checks
+
+
+
+
+
+
+def get_vps_public_ip():
+    ip = run_cmd(["curl", "-4", "-s", "--max-time", "2", "https://ifconfig.me"], timeout=3).strip()
+
+    if ip:
+        return ip
+
+    out = run_cmd(["hostname", "-I"], timeout=2).strip()
+    if out:
+        return out.split()[0]
+
+    return "unknown"
+
+
+def get_default_dev():
+    out = run_cmd(["ip", "route", "get", "1.1.1.1"], timeout=2)
+
+    parts = out.split()
+    for idx, part in enumerate(parts):
+        if part == "dev" and idx + 1 < len(parts):
+            return parts[idx + 1]
+
+    return "unknown"
+
+
+def get_wg_listen_port():
+    port = run_cmd(["wg", "show", WG_IF, "listen-port"], timeout=2).strip()
+    return port if port else "unknown"
+
+
+def service_state(name):
+    if run_cmd(["systemctl", "is-active", name], timeout=2).strip() == "active":
+        return "active"
+    return "inactive"
+
+
+def http_status(url):
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "plexedge-cli"})
+        context = None
+        if url.startswith("https://"):
+            context = ssl._create_unverified_context()
+
+        with urllib.request.urlopen(req, timeout=4, context=context) as response:
+            return "OK" if response.status < 500 else f"HTTP {response.status}"
+    except Exception:
+        return "FAIL"
+
+
+def count_established(port):
+    out = run_cmd(["ss", "-Htn", "state", "established"], timeout=3)
+    suffix = f":{port}"
+    count = 0
+
+    for line in out.splitlines():
+        parts = line.split()
+        for part in parts:
+            if part.endswith(suffix):
+                count += 1
+                break
+
+    return count
+
+
+def collect_edge():
+    peers = wg_peers()
+
+    checks = EDGE_CHECKS
+
+    edge = {
+        "vps_wg_ip": VPS_WG_IP,
+        "vps_public": get_vps_public_ip(),
+        "vps_dev": get_default_dev(),
+        "wg_listen": get_wg_listen_port(),
+        "caddy": service_state("caddy"),
+        "wireguard": service_state("wg-quick@wg0"),
+        "https_conns": count_established(443),
+        "plex_conns": count_established(32400),
+        "peers": [],
+        "checks": [],
+    }
+
+    for server in SERVERS:
+        peer = peers.get(server["tunnel_ip"], {})
+        edge["peers"].append({
+            "name": server["name"],
+            "short": server["short"],
+            "ip": server["tunnel_ip"],
+            "ping": ping_ms(server["tunnel_ip"]),
+            "endpoint": peer.get("endpoint", "(none)") or "(none)",
+            "handshake": age_string(peer.get("latest", "0")),
+            "rx": fmt_bytes(peer.get("rx", 0)),
+            "tx": fmt_bytes(peer.get("tx", 0)),
+        })
+
+    for name, url in checks:
+        edge["checks"].append({
+            "name": name,
+            "url": url,
+            "status": http_status(url),
+        })
+
+    return edge
+
+
+def render_edge(width, compact=False):
+    edge = collect_edge()
+    peer_name_width = max(12, max((visible_len(p["short"]) for p in edge["peers"]), default=12))
+
+    rows = []
+    rows.append(
+        field("SERVICE", 18, "b_white") + " " +
+        field("STATUS", 18, "b_white") + " " +
+        field("DETAIL", 38, "b_white")
+    )
+    rows.append(color("─" * min(76, width - 4), "gray"))
+
+    caddy_col = "b_green" if edge["caddy"] == "active" else "b_red"
+    wg_col = "b_green" if edge["wireguard"] == "active" else "b_red"
+
+    rows.append(field("Public Endpoint", 18) + " " + field(edge["vps_public"], 18, "b_cyan") + " " + field("Via " + edge["vps_dev"], 38))
+    rows.append(field("VPS WG IP", 18) + " " + field(edge["vps_wg_ip"], 18, "b_cyan") + " " + field("Local tunnel gateway", 38))
+    rows.append(field("WG Listener", 18) + " " + field(edge["wg_listen"], 18, "b_cyan") + " " + field("Tunnel entrypoint", 38))
+    rows.append(field("Caddy", 18) + " " + field(edge["caddy"], 18, caddy_col) + " " + field("Reverse proxy", 38))
+    rows.append(field("WireGuard", 18) + " " + field(edge["wireguard"], 18, wg_col) + " " + field("WG0 tunnel", 38))
+    rows.append(field("HTTPS conns", 18) + " " + field(str(edge["https_conns"]), 18, "b_cyan") + " " + field("Port 443 established", 38))
+    rows.append(field("Plex conns", 18) + " " + field(str(edge["plex_conns"]), 18, "b_cyan") + " " + field("Port 32400 established", 38))
+
+    box("Infrastructure", rows, width, "b_white")
+
+    print()
+
+    peer_rows = []
+
+    wg_public_endpoint = f"{edge['vps_public']}:{edge['wg_listen']}"
+    peer_rows.append(
+        field("WIREGUARD", peer_name_width, "b_white") + " " +
+        field("IP", 13, "b_white") + " " +
+        field("ENDPOINT", max(18, width - peer_name_width - 20), "b_white")
+    )
+    peer_rows.append(
+        field("VPS", peer_name_width) + " " +
+        field(edge["vps_wg_ip"], 13) + " " +
+        field(wg_public_endpoint, max(18, width - peer_name_width - 20))
+    )
+    peer_rows.append(color("─" * min(width - 4, 84), "gray"))
+
+    ip_width = 13
+    hs_width = 8
+    ping_width = 10
+    rxtx_width = 19
+
+    # Body width is width - 4 inside the box.  There are 5 spaces between 6 columns.
+    endpoint_width = max(8, width - 4 - peer_name_width - ip_width - hs_width - ping_width - rxtx_width - 5)
+
+    peer_rows.append(
+        field("PEER", peer_name_width, "b_white") + " " +
+        field("IP", ip_width, "b_white") + " " +
+        field("ENDPOINT", endpoint_width, "b_white") + " " +
+        field("WG HS", hs_width, "b_white") + " " +
+        field("PING", ping_width, "b_white") + " " +
+        field("RX/TX", rxtx_width, "b_white")
+    )
+    peer_rows.append(color("─" * min(width - 4, peer_name_width + ip_width + hs_width + ping_width + rxtx_width + endpoint_width + 5), "gray"))
+
+    for peer in edge["peers"]:
+        wg_col = "b_green" if peer["handshake"] != "never" else "b_red"
+        ping_col = "b_green" if peer["ping"] != "fail" else "b_red"
+        rxtx = f"{peer['rx']} / {peer['tx']}"
+
+        peer_rows.append(
+            field(peer["short"], peer_name_width) + " " +
+            field(peer["ip"], ip_width) + " " +
+            field(peer["endpoint"], endpoint_width) + " " +
+            field(peer["handshake"], hs_width, wg_col) + " " +
+            field(peer["ping"], ping_width, ping_col) + " " +
+            field(rxtx, rxtx_width)
+        )
+
+    box("Tunnel Peers", peer_rows, width, "b_cyan")
+
+    if compact:
+        return
+
+    print()
+
+    check_rows = []
+    check_rows.append(
+        field("CHECK", 20, "b_white") + " " +
+        field("STATUS", 8, "b_white") + " " +
+        field("URL", 46, "b_white")
+    )
+    check_rows.append(color("─" * min(84, width - 4), "gray"))
+
+    for check in edge["checks"]:
+        status_col = "b_green" if check["status"] == "OK" else "b_red"
+        check_rows.append(
+            field(check["name"], 20) + " " +
+            field(check["status"], 8, status_col) + " " +
+            field(check["url"], max(20, width - 36))
+        )
+
+    box("Path Checks", check_rows, width, "b_blue")
+
+
+def render_header(width, sessions, warnings):
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    transcodes = sum(1 for s in sessions if s["transcode"])
+    direct = sum(1 for s in sessions if s["decision"] == "Direct Play")
+
+    health = badge("HEALTHY", "green") if not warnings else badge("ATTENTION", "yellow")
+    top = f" {APP_TITLE} "
+    sub = f" {APP_SUBTITLE} "
+
+    print(color("╔" + "═" * (width - 2) + "╗", "b_cyan"))
+    print(color("║", "b_cyan") + fit(color(top.center(width - 2), "b_white"), width - 2) + color("║", "b_cyan"))
+    print(color("║", "b_cyan") + fit(color(sub.center(width - 2), "gray"), width - 2) + color("║", "b_cyan"))
+    print(color("╚" + "═" * (width - 2) + "╝", "b_cyan"))
+
+    warn_badge = badge(str(len(warnings)) + " WARN", "yellow" if warnings else "green")
+    row = f"{health} {badge(str(len(sessions)) + ' STREAMS', 'blue')} {badge(str(direct) + ' DIRECT', 'green')} {badge(str(transcodes) + ' TC', 'red' if transcodes else 'green')} {warn_badge} {color(now, 'gray')}"
+    print(fit(row, width - 1))
+    print()
+
+
+def render_server_health(width, servers):
+    rows = []
+
+    rows.append(
+        field("SERVER", 24, "b_white") + " " +
+        field("API", 6, "b_white") + " " +
+        field("WG HS", 8, "b_white") + " " +
+        field("PING", 12, "b_white") + " " +
+        field("STR", 4, "b_white") + " " +
+        field("TC", 4, "b_white") + " " +
+        field("RX/TX", 22, "b_white")
+    )
+    rows.append(color("─" * min(86, width - 4), "gray"))
+
+    for s in servers:
+        peer = s["peer"]
+
+        api = "OK" if s["identity"].get("ok") else "FAIL"
+        wg = age_string(peer.get("latest", "0"))
+        ping = s["ping"]
+        streams = str(len(s["sessions"]))
+        transcodes = str(sum(1 for item in s["sessions"] if item.get("transcode")))
+        rxtx = f"{fmt_bytes(peer.get('rx', 0))} / {fmt_bytes(peer.get('tx', 0))}"
+
+        rows.append(
+            field(s["name"], 24, "b_white" if len(s["sessions"]) else "gray") + " " +
+            field(api, 6, "b_green" if api == "OK" else "b_red") + " " +
+            field(wg, 8, "b_green" if wg != "never" else "b_red") + " " +
+            field(ping, 12, "b_green" if ping != "fail" else "b_red") + " " +
+            field(streams, 4, "b_blue" if streams != "0" else None) + " " +
+            field(transcodes, 4, "b_red" if transcodes != "0" else "b_green") + " " +
+            field(rxtx, 22)
+        )
+
+    box("Server Health", rows, width, "b_white")
+
+
+
+def server_border_for_name(name):
+    name = str(name or "")
+
+    for server in SERVERS:
+        if name in (server.get("name"), server.get("short"), server.get("plex_name")):
+            return server.get("border", "b_white")
+
+    lower = name.lower()
+
+    if "linux" in lower:
+        return "b_classic_green"
+
+    if "windows" in lower:
+        return "b_blue"
+
+    return "b_white"
+
+
+def decision_badge(decision):
+    if decision == "Direct Play":
+        return badge("DIRECT PLAY", "green")
+
+    if decision == "Direct Stream":
+        return badge("DIRECT STREAM", "yellow")
+
+    return badge("TRANSCODE", "red")
+
+
+def grouped_stream_rows(width, group_sessions, details=False):
+    rows = []
+    title_width = width - 20
+    bar_width = max(18, min(32, width - 72))
+
+    for idx, s in enumerate(group_sessions, start=1):
+        state = badge(s["state"].upper(), "green" if s["state"] == "playing" else "yellow")
+        quality = decision_badge(s["decision"])
+        device = s["device"] or s["platform_client"] or "unknown"
+        bandwidth = s["bandwidth"] or "?"
+        device_flag = badge("NEW DEVICE", "yellow") if s.get("device_status") == "NEW" else badge("KNOWN", "green")
+
+        if idx > 1:
+            rows.append(color("─" * (width - 4), "gray"))
+
+        rows.append(f"{color(s['user'], 'b_white')} {state} {quality} {device_flag}")
+        rows.append(f"{'Watching':<10}: {cut(s['title'], title_width)}")
+        rows.append(f"{'Progress':<10}: {progress_bar(s['percent'], bar_width)}  {s['progress']}")
+        rows.append(f"{'Remaining':<10}: {s['remaining']}  ends around {s['ends_at']}")
+        rows.append(f"{'Device':<10}: {cut(s['player'] + ' | ' + device, title_width)}")
+        rows.append(f"{'Client IP':<10}: {s['address']}")
+        rows.append(f"{'ISP/Geo':<10}: {cut(s['isp'], title_width)}")
+        stream_line = f"Video {s['video_decision']} | Audio {s['audio_decision']} | {bandwidth} kbps"
+
+        pipe_lines = [s["source_line"], stream_line]
+
+        if s["transcode"] or details:
+            pipe_lines.insert(1, s["output_line"])
+
+        widths = pipe_widths(*pipe_lines)
+
+        rows.append(f"{'Source':<10}: {cut(align_pipe(s['source_line'], widths), title_width)}")
+
+        if s["transcode"] or details:
+            rows.append(f"{'Output':<10}: {cut(align_pipe(s['output_line'], widths), title_width)}")
+
+        rows.append(f"{'Stream':<10}: {cut(align_pipe(stream_line, widths), title_width)}")
+
+        if s["transcode"]:
+            extra = []
+            if s["hw_status"]:
+                extra.append(s["hw_status"])
+            if s["tc_speed"]:
+                extra.append(f"speed {s['tc_speed']}")
+            if s["tc_throttled"]:
+                extra.append(f"throttled {s['tc_throttled']}")
+
+            rows.append(color(f"{'Transcode':<10}: " + (", ".join(extra) if extra else "active"), "b_yellow"))
+
+        if details:
+            rows.append(f"{'Machine':<10}: {cut(s.get('player_machine_id', '') or 'unknown', title_width)}")
+
+    return rows
+
+
+def render_stream(width, idx, s):
+    if s["decision"] == "Direct Play":
+        quality = badge("DIRECT PLAY", "green")
+    elif s["decision"] == "Direct Stream":
+        quality = badge("DIRECT STREAM", "yellow")
+    else:
+        quality = badge("TRANSCODE", "red")
+
+    state = badge(s["state"].upper(), "green" if s["state"] == "playing" else "yellow")
+    device = s["device"] or s["platform_client"] or "unknown"
+    bandwidth = s["bandwidth"] or "?"
+
+    border = server_border_for_name(s.get("server_full") or s.get("server"))
+
+    bar_width = max(18, min(38, width - 72))
+    title_width = width - 18
+
+    rows = [
+        f"{color(s['user'], 'b_white')} {state} {quality}",
+        color("─" * (width - 4), "gray"),
+        f"{'Server':<10}: {s['server_full']}",
+        f"{'Watching':<10}: {cut(s['title'], title_width)}",
+        f"{'Progress':<10}: {progress_bar(s['percent'], bar_width)}  {s['progress']}",
+        f"{'Device':<10}: {cut(s['player'] + ' | ' + device, title_width)}",
+        f"{'Client IP':<10}: {s['address']}",
+        f"{'ISP':<10}: {cut(s['isp'], title_width)}",
+        f"{'Stream':<10}: Video {s['video_decision']} | Audio {s['audio_decision']} | {bandwidth} kbps",
+    ]
+
+    if s["transcode"]:
+        extra = []
+        if s["tc_speed"]:
+            extra.append(f"speed {s['tc_speed']}")
+        if s["tc_throttled"]:
+            extra.append(f"throttled {s['tc_throttled']}")
+
+        rows.append(color(f"{'Transcode':<10}: " + (", ".join(extra) if extra else "active"), "b_yellow"))
+
+    box(f"Stream {idx} | {s['user']} | {s['server']}", rows, width, border)
+
+
+def render_active(width, sessions, details=False):
+    if not sessions:
+        box("Active Now", [color("No active Plex streams.", "gray")], width, "b_green")
+        return
+
+    grouped = {}
+    order = []
+
+    for session in sessions:
+        key = session["server_full"]
+
+        if key not in grouped:
+            grouped[key] = []
+            order.append(key)
+
+        grouped[key].append(session)
+
+    for key in order:
+        group_sessions = grouped[key]
+        border = server_border_for_name(key)
+        count = len(group_sessions)
+        label = "stream" if count == 1 else "streams"
+        server_short = group_sessions[0]["server"]
+
+        title = f"{server_short} | {count} active {label}"
+        box(title, grouped_stream_rows(width, group_sessions, details), width, border)
+        print()
+
+
+def render_user_summary(width, sessions):
+    rows = []
+    header = f"{'USER':<18} {'SERVER':<14} {'STATE':<10} {'QUALITY':<14} {'DEVICE':<18} {'ISP':<26}"
+    rows.append(color(header, "b_white"))
+    rows.append(color("─" * min(len(header), width - 4), "gray"))
+
+    if not sessions:
+        rows.append(color("No active users.", "gray"))
+    else:
+        for s in sessions:
+            rows.append(
+                f"{cut(s['user'], 18):<18} "
+                f"{cut(s['server'], 14):<14} "
+                f"{cut(s['state'], 10):<10} "
+                f"{cut(s['decision'], 14):<14} "
+                f"{cut(s['device'] or s['platform_client'], 18):<18} "
+                f"{cut(s.get('device_status', 'Known'), 8):<8} "
+                f"{cut(s['isp'], 22):<22}"
+            )
+
+    box("User Summary", rows, width, "b_cyan")
+
+
+def render_warnings(width, warnings):
+    if not warnings:
+        rows = [badge("NONE", "green") + " Everything looks good."]
+        border = "b_green"
+    else:
+        rows = [color("• " + w, "b_yellow") for w in warnings]
+        border = "b_yellow"
+
+    box("Warnings", rows, width, border)
+
+
+def render_public(width, public_checks):
+    rows = []
+
+    for item in public_checks:
+        status = badge("OK", "green") if item["ok"] else badge("FAIL", "red")
+        rows.append(f"{item['name']:<24} {status}  {item['url']}")
+
+    box("Public URLs", rows, width, "b_cyan")
+
+
+def key_footer(args):
+    if getattr(args, "live", False):
+        return "[C]LI View | [R]efresh | [Q]uit"
+
+    return "[L]ive View | [R]efresh | [Q]uit"
+
+
+
+def current_view(args):
+    if getattr(args, "help_view", False):
+        return "help"
+
+    if getattr(args, "live", False):
+        return "live"
+
+    return "cli"
+
+
+def key_footer(args):
+    view = current_view(args)
+
+    if view == "help":
+        return "[C]LI View | [L]ive View | [Q]uit"
+
+    if view == "live":
+        return "[C]LI View | [R]efresh | [Q]uit | [H]elp"
+
+    return "[L]ive View | [R]efresh | [Q]uit | [H]elp"
+
+
+
+def render_help_header(width):
+    top = f" {APP_TITLE} "
+    sub = " Help and Controls "
+
+    print(color("╔" + "═" * (width - 2) + "╗", "b_cyan"))
+    print(color("║", "b_cyan") + fit(color(top.center(width - 2), "b_white"), width - 2) + color("║", "b_cyan"))
+    print(color("║", "b_cyan") + fit(color(sub.center(width - 2), "gray"), width - 2) + color("║", "b_cyan"))
+    print(color("╚" + "═" * (width - 2) + "╝", "b_cyan"))
+    print()
+
+
+
+def render_help(width, args):
+    nav_rows = []
+    nav_rows.append(field("KEY", 10, "b_white") + " " + field("ACTION", 24, "b_white") + " " + field("NOTES", 42, "b_white"))
+    nav_rows.append(color("─" * min(82, width - 4), "gray"))
+    nav_rows.append(field("[C]", 10, "b_cyan") + " " + field("CLI View", 24, "b_white") + " " + field("Main Plex streams dashboard", 42))
+    nav_rows.append(field("[L]", 10, "b_cyan") + " " + field("Live View", 24, "b_white") + " " + field("Infrastructure, tunnel peers, and path checks", 42))
+    nav_rows.append(field("[Q]", 10, "b_cyan") + " " + field("Quit", 24, "b_white") + " " + field("Exit cleanly", 42))
+    nav_rows.append(field("[H]", 10, "b_cyan") + " " + field("Help", 24, "b_white") + " " + field("This screen", 42))
+    nav_rows.append(field("Ctrl+C", 10, "b_yellow") + " " + field("Emergency Exit", 24, "b_white") + " " + field("Still works if needed", 42))
+    box("Help | Navigation", nav_rows, width, "b_cyan")
+
+    print()
+
+    option_rows = []
+    option_rows.append(field("COMMAND", 24, "b_white") + " " + field("PURPOSE", 52, "b_white"))
+    option_rows.append(color("─" * min(82, width - 4), "gray"))
+    option_rows.append(field("pe", 24, "b_cyan") + " " + field("Start the main Plex CLI dashboard", 52))
+    option_rows.append(field("pe --once", 24, "b_cyan") + " " + field("Render once and exit", 52))
+    option_rows.append(field("pe --live", 24, "b_cyan") + " " + field("Start in Live infrastructure view", 52))
+    option_rows.append(field("pe --all", 24, "b_cyan") + " " + field("Infrastructure summary plus Plex streams", 52))
+    option_rows.append(field("pe --details", 24, "b_cyan") + " " + field("Show extra stream technical details", 52))
+    option_rows.append(field("pe --show-warnings", 24, "b_cyan") + " " + field("Show warnings section", 52))
+    option_rows.append(field("pe --show-urls", 24, "b_cyan") + " " + field("Show public URL checks", 52))
+    option_rows.append(field("pe --no-isp", 24, "b_cyan") + " " + field("Disable ISP and Geo lookups", 52))
+    option_rows.append(field("pe --width 108", 24, "b_cyan") + " " + field("Force dashboard width", 52))
+    option_rows.append(field("pe --refresh 10", 24, "b_cyan") + " " + field("Set refresh interval in seconds", 52))
+    option_rows.append(field("pe --no-clear", 24, "b_cyan") + " " + field("Do not hard-clear terminal on launch", 52))
+    box("Help | Command Options", option_rows, width, "b_white")
+
+    print()
+
+    file_rows = []
+    file_rows.append(field("ITEM", 22, "b_white") + " " + field("LOCATION", 54, "b_white"))
+    file_rows.append(color("─" * min(82, width - 4), "gray"))
+    file_rows.append(field("Main script", 22, "b_cyan") + " " + field("/usr/local/bin/plexedge-cli", 54))
+    file_rows.append(field("Private config", 22, "b_cyan") + " " + field(CONFIG_FILE, 54))
+    file_rows.append(field("Private token env", 22, "b_cyan") + " " + field(ENV_FILE, 54))
+    file_rows.append(field("Old env symlink", 22, "b_cyan") + " " + field("/etc/plexedge.env -> /etc/plexedge/env", 54))
+    file_rows.append(field("ISP cache", 22, "b_cyan") + " " + field(ISP_CACHE_FILE, 54))
+    file_rows.append(field("Device cache", 22, "b_cyan") + " " + field(DEVICE_CACHE_FILE, 54))
+    file_rows.append(field("WireGuard config", 22, "b_cyan") + " " + field("/etc/wireguard/wg0.conf", 54))
+    file_rows.append(field("Caddy config", 22, "b_cyan") + " " + field("/etc/caddy/Caddyfile", 54))
+    file_rows.append(field("Alias usually in", 22, "b_cyan") + " " + field("~/.bashrc or ~/.bash_aliases", 54))
+    file_rows.append(field("Timezone override", 22, "b_cyan") + " " + field("PLEXEDGE_TZ, default " + DISPLAY_TZ, 54))
+    box("Help | Files and Locations", file_rows, width, "b_blue")
+
+    print()
+
+    status_rows = []
+    status_rows.append(field("SETTING", 22, "b_white") + " " + field("CURRENT", 54, "b_white"))
+    status_rows.append(color("─" * min(82, width - 4), "gray"))
+    status_rows.append(field("Config source", 22, "b_cyan") + " " + field(CONFIG_FILE, 54))
+    status_rows.append(field("Servers loaded", 22, "b_cyan") + " " + field(str(len(SERVERS)), 54))
+    status_rows.append(field("Edge checks loaded", 22, "b_cyan") + " " + field(str(len(EDGE_CHECKS)), 54))
+    status_rows.append(field("Width", 22, "b_cyan") + " " + field(str(width), 54))
+    status_rows.append(field("Refresh", 22, "b_cyan") + " " + field(str(args.refresh) + " seconds", 54))
+    status_rows.append(field("Warnings hidden", 22, "b_cyan") + " " + field("yes" if not args.show_warnings else "no", 54))
+    status_rows.append(field("Public URLs hidden", 22, "b_cyan") + " " + field("yes" if not args.show_urls else "no", 54))
+    status_rows.append(field("ISP lookups", 22, "b_cyan") + " " + field("off" if args.no_isp else "on", 54))
+    status_rows.append(field("Ctrl+C", 22, "b_yellow") + " " + field("Emergency exit, not shown in normal footer", 54))
+    box("Help | Current Settings", status_rows, width, "b_magenta")
+
+    print()
+
+    server_rows = []
+    server_rows.append(field("SERVER", 22, "b_white") + " " + field("TUNNEL IP", 14, "b_white") + " " + field("PLEX URL", 38, "b_white"))
+    server_rows.append(color("─" * min(82, width - 4), "gray"))
+
+    for server in SERVERS:
+        server_rows.append(
+            field(server["name"], 22, "b_white") + " " +
+            field(server["tunnel_ip"], 14, "b_cyan") + " " +
+            field(server["base_url"], 38)
+        )
+
+    box("Help | Configured Servers", server_rows, width, "b_green")
+
+
+
+def render_once(args, hard_clear=False):
+    width = get_width(args.width)
+
+    clear_screen(hard=hard_clear)
+
+    if getattr(args, "help_view", False):
+        render_help_header(width)
+        render_help(width, args)
+        print()
+        print(color(key_footer(args), "gray"))
+        return
+
+    if args.live:
+        # Pull real Plex session stats for the top banner.
+        # Live View still renders the infrastructure/tunnel dashboard below.
+        _, sessions, warnings, _ = collect(args)
+        render_header(width, sessions, warnings)
+        render_edge(width, compact=False)
+        print()
+        print(color(f"Refresh {args.refresh}s | {key_footer(args)}", "gray"))
+        return
+
+    servers, sessions, warnings, public_checks = collect(args)
+    render_header(width, sessions, warnings)
+
+    if args.all:
+        render_edge(width, compact=True)
+        print()
+
+    render_server_health(width, servers)
+    print()
+    render_active(width, sessions, args.details)
+    render_user_summary(width, sessions)
+    print()
+
+    if args.show_warnings:
+        render_warnings(width, warnings)
+        print()
+
+    if args.show_urls:
+        render_public(width, public_checks)
+        print()
+
+    print(color(f"Refresh {args.refresh}s | {key_footer(args)}", "gray"))
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Plex Edge CLI Dashboard")
+    parser.add_argument("--once", action="store_true", help="Run once and exit")
+    parser.add_argument("--width", type=int, help="Force dashboard width, example: --width 110")
+    parser.add_argument("--refresh", type=int, default=30, help="Refresh seconds")
+    parser.add_argument("--no-isp", action="store_true", help="Disable ISP lookups")
+    parser.add_argument("--details", action="store_true", help="Show extra stream technical details")
+    parser.add_argument("--live", action="store_true", help="Show infrastructure and tunnel dashboard")
+    parser.add_argument("--all", action="store_true", help="Show infrastructure summary plus Plex streams dashboard")
+    parser.add_argument("--no-clear", action="store_true", help="Do not hard clear terminal on launch")
+    parser.add_argument("--show-warnings", action="store_true", help="Show warnings section")
+    parser.add_argument("--show-urls", action="store_true", help="Show public URL section")
+    return parser.parse_args()
+
+
+def enable_quit_key():
+    if not sys.stdin.isatty():
+        return None
+
+    try:
+        fd = sys.stdin.fileno()
+        old_settings = termios.tcgetattr(fd)
+        tty.setcbreak(fd)
+        return old_settings
+    except Exception:
+        return None
+
+
+def restore_quit_key(old_settings):
+    if old_settings is None:
+        return
+
+    try:
+        termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, old_settings)
+    except Exception:
+        pass
+
+
+def read_control_key():
+    if not sys.stdin.isatty():
+        return ""
+
+    try:
+        readable, _, _ = select.select([sys.stdin], [], [], 0)
+
+        if not readable:
+            return ""
+
+        return sys.stdin.read(1).lower()
+    except Exception:
+        return ""
+
+
+def sleep_for_control_key(seconds):
+    end = time.time() + max(0, seconds)
+
+    while time.time() < end:
+        key = read_control_key()
+
+        if key in ("q", "l", "c", "r", "h"):
+            return key
+
+        remaining = end - time.time()
+        time.sleep(min(0.10, max(0.01, remaining)))
+
+    return ""
+
+
+def wait_for_control_key():
+    while True:
+        key = read_control_key()
+
+        if key in ("q", "l", "c", "r", "h"):
+            return key
+
+        time.sleep(0.10)
+
+
+
+def main():
+    args = parse_args()
+    load_config()
+    load_env()
+    args.help_view = False
+
+    if args.once:
+        render_once(args, hard_clear=not args.no_clear)
+        return
+
+    old_settings = enable_quit_key()
+
+    try:
+        first = True
+
+        while True:
+            render_once(args, hard_clear=(first and not args.no_clear))
+            first = False
+
+            if getattr(args, "help_view", False):
+                key = wait_for_control_key()
+            else:
+                key = sleep_for_control_key(args.refresh)
+
+            if key == "q":
+                break
+
+            if key == "r":
+                continue
+
+            if key == "h":
+                args.help_view = True
+                first = True
+                continue
+
+            if key == "l":
+                args.help_view = False
+                args.live = True
+
+                if hasattr(args, "all"):
+                    args.all = False
+
+                first = True
+                continue
+
+            if key == "c":
+                args.help_view = False
+                args.live = False
+
+                if hasattr(args, "all"):
+                    args.all = False
+
+                first = True
+                continue
+
+    except KeyboardInterrupt:
+        pass
+
+    finally:
+        restore_quit_key(old_settings)
+
+    print()
+    print("Bye.")
+
+
+
+if __name__ == "__main__":
+    main()
